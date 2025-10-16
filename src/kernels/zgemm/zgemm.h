@@ -79,4 +79,10 @@ void set_faster_i2f_mode(std::string mode);
 void test_rmsnorm_rope(Tensor input, Tensor output, Tensor norm_q, Tensor norm_k, Tensor rotary_emb);
 void test_pack_qkv(Tensor input, Tensor out_q, Tensor out_k, Tensor out_v, int numTokens);
 
+// W8A8 tests
+void test_w8a8_mma();
+void test_quantize_w8a8_act();
+void test_gemm_w8a8();
+void test_w8a8_full();
+
 }; // namespace nunchaku::kernels

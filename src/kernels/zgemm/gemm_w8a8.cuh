@@ -6,6 +6,8 @@ namespace nunchaku::kernels {
 
 class GEMM_W8A8 : public GEMMBase<GEMMConfig_W8A8> {
 public:
+    IMPORT_GEMM_BASE(GEMMConfig_W8A8);
+    
     using psum_warp = std::array<packed_psum_t, WARP_M_TILES * WARP_N_TILES>;
 
     __device__ __forceinline__ static packed_psum_t mma(packed_act_t act, packed_wgt_t wgt, packed_psum_t psum) {
@@ -211,6 +213,8 @@ public:
     // each thread block quantize WARP_M * K tile (32 * K)
     template<bool fuse_glu>
     struct quantize_w8a8_act_kernel {
+        static constexpr int MIN_ARCH = std::is_same_v<half_t, __nv_bfloat16> ? 800 : 750;
+        
         static constexpr bool check(int M, int K) {
             const int K2 = fuse_glu ? K / 2 : K;
             return M % WARP_M == 0 && K2 % WARP_K == 0;
