@@ -47,15 +47,20 @@ void quantize_w4a4_act_fuse_lora(Tensor input,
 void quantize_w4a4_act(Tensor input, Tensor output, Tensor oscales);
 void quantize_w4a4_wgt(Tensor input, Tensor output, Tensor oscales);
 
-void gemm_w8a8(Tensor act,     // [M, K]
-               Tensor wgt,     // [N, K]
-               Tensor out,     // [M, N]
-               Tensor ascales, // [1, M]
-               Tensor wscales, // [1, N]
-               Tensor bias     // packed ws  [N]
-);
+void gemm_w8a8(Tensor act,            // packed act [M, K]
+               Tensor wgt,            // packed wgt [N, K]
+               Tensor out,            // linear     [M, N]
+               Tensor qout,           // packed act [M, N]
+               Tensor ascales,        // packed as  [K / 32, M]
+               Tensor wscales,        // packed ws  [K / 32, N]
+               Tensor oscales,        // packed as  [N / 32, M]
+               Tensor bias,           // packed ws  [N]
+               Tensor smooth_factor,  // packed ws  [N]
+               bool fuse_gelu = false,
+               float alpha = 1.0f);
 
-void quantize_w8a8_act(Tensor input, Tensor output, Tensor oscales, bool fuse_glu);
+void quantize_w8a8_act(Tensor input, Tensor output, Tensor oscales, bool fuse_glu = false);
+void quantize_w8a8_wgt(Tensor input, Tensor output, Tensor oscales);
 
 // void gemm_w8a8_fuse_litela(
 //     Tensor act,      // [B, (M), K]
@@ -78,5 +83,11 @@ void set_faster_i2f_mode(std::string mode);
 // FOR TEST ONLY
 void test_rmsnorm_rope(Tensor input, Tensor output, Tensor norm_q, Tensor norm_k, Tensor rotary_emb);
 void test_pack_qkv(Tensor input, Tensor out_q, Tensor out_k, Tensor out_v, int numTokens);
+
+// W8A8 tests
+void test_w8a8_mma();
+void test_quantize_w8a8_act();
+void test_gemm_w8a8();
+void test_w8a8_full();
 
 }; // namespace nunchaku::kernels
