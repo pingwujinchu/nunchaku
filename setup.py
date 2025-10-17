@@ -169,6 +169,8 @@ if __name__ == "__main__":
             "src/kernels/zgemm/gemm_w4a4_launch_bf16_int4.cu",
             "src/kernels/zgemm/gemm_w4a4_launch_bf16_fp4.cu",
             "src/kernels/zgemm/gemm_w8a8.cu",
+            "src/kernels/zgemm/gemm_w8a8_launch_fp16.cu",
+            "src/kernels/zgemm/gemm_w8a8_launch_bf16.cu",
             "src/kernels/zgemm/attention.cu",
             "src/kernels/dwconv.cu",
             "src/kernels/gemm_batched.cu",
