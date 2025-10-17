@@ -1,11 +1,15 @@
 #pragma once
 
 #include "gemm_base.cuh"
+#include "lora.cuh"
 
 namespace nunchaku::kernels {
 
 class GEMM_W8A8 : public GEMMBase<GEMMConfig_W8A8> {
 public:
+    IMPORT_GEMM_BASE(GEMMConfig_W8A8);
+    using Base = GEMMBase<GEMMConfig_W8A8>;
+    
     using psum_warp = std::array<packed_psum_t, WARP_M_TILES * WARP_N_TILES>;
 
     __device__ __forceinline__ static packed_psum_t mma(packed_act_t act, packed_wgt_t wgt, packed_psum_t psum) {
@@ -481,6 +485,266 @@ public:
                                       K,
                                       epilogueArgs,
                                       alwaysfalse);
+        }
+    };
+
+    template<bool FUSE_GELU, bool USE_UNSIGNED>
+    struct EpilogueQuantize {
+        using oscales_t = packed_ascale_t;
+
+        struct Arguments {
+            packed_act_t *qout;
+            oscales_t *oscales;
+
+            half_t shift_value;
+            const packed_wscale_t *smooth_factor;
+        };
+
+        static constexpr int NUM_PACKS  = INSN_K / INSN_N;
+        static constexpr int NUM_GROUPS = WARP_N_TILES / NUM_PACKS;
+
+        __device__ __forceinline__ void apply_quantize(fpsum_warp fpsum,
+                                                       int M,
+                                                       int N,
+                                                       int K,
+                                                       packed_act_t *qout,
+                                                       oscales_t *oscales,
+                                                       half_t shift_value,
+                                                       const packed_wscale_t *smooth_factor) {
+            const int laneId = threadIdx.x % WARP_SIZE;
+            const int warpId = threadIdx.x / WARP_SIZE;
+
+            __shared__ half_t oscale_shmem[NUM_WARPS][WARP_M];
+
+            wscale_warp smooth;
+            load_wscale(smooth_factor, 0, N, smooth, true);
+
+#pragma unroll
+            for (int group = 0; group < NUM_GROUPS; group++) {
+#pragma unroll
+                for (int i = 0; i < WARP_M_TILES; i++) {
+                    packed_fpsum_t tmp[NUM_PACKS];
+
+#pragma unroll
+                    for (int j = 0; j < NUM_PACKS; j++) {
+                        half2_t ws1 = broadcast_wscale(smooth, (group * NUM_PACKS + j) * 4, laneId);
+                        half2_t ws2 = broadcast_wscale(smooth, (group * NUM_PACKS + j) * 4 + 2, laneId);
+#pragma unroll
+                        for (int k = 0; k < 4; k++) {
+                            half2_t src  = fpsum[i * WARP_N_TILES + group * NUM_PACKS + j].data[k];
+                            half2_t &dst = tmp[j].data[k];
+
+                            if constexpr (FUSE_GELU) {
+                                dst = gelu_half2(src);
+                            } else {
+                                dst = src;
+                            }
+
+                            dst += half2_t(shift_value, shift_value);
+                        }
+
+                        tmp[j].data[0] = h2div(tmp[j].data[0], ws1);
+                        tmp[j].data[1] = h2div(tmp[j].data[1], ws1);
+                        tmp[j].data[2] = h2div(tmp[j].data[2], ws2);
+                        tmp[j].data[3] = h2div(tmp[j].data[3], ws2);
+                    }
+
+                    packed_act_t qresult;
+                    quantize_w8a8_from_fpsum_warp<USE_UNSIGNED>(tmp, qresult, &oscale_shmem[warpId][i * INSN_M]);
+
+                    store(&qout[((group * NUM_WARPS + warpId) * WARP_M_TILES + i) * WARP_SIZE + laneId], qresult);
+                }
+
+                __syncwarp();
+                pack_ascales(&oscale_shmem[warpId][0],
+                             &oscales[(group * NUM_WARPS + warpId) * ASCALES_NUM_PACKS * ASCALES_VALID_LANES]);
+                __syncwarp();
+            }
+        }
+
+        __device__ __forceinline__ void
+        operator()(const BlockInfo binfo, fpsum_warp fpsum, int M, int N, int K, const Arguments &args) {
+            const int bm = binfo.bm;
+            const int bn = binfo.bn;
+
+            apply_quantize(fpsum,
+                           M,
+                           N,
+                           K,
+                           args.qout + (bm * N / WARP_K + bn * NUM_GROUPS) * NUM_WARPS * WARP_M_TILES * WARP_SIZE,
+                           args.oscales +
+                               (bm * N / WARP_K + bn * NUM_GROUPS) * NUM_WARPS * ASCALES_NUM_PACKS * ASCALES_VALID_LANES,
+                           args.shift_value,
+                           args.smooth_factor + bn * WSCALES_NUM_PACKS * WSCALES_VALID_LANES);
+        }
+    };
+
+    template<bool use_unsigned>
+    __device__ __forceinline__ static void quantize_w8a8_from_fpsum_warp(const packed_fpsum_t (&fpsum)[INSN_K / INSN_N],
+                                                                         packed_act_t &output,
+                                                                         half_t *output_scale) {
+        const int laneId = threadIdx.x % WARP_SIZE;
+
+        constexpr float QVALUE_MAX_SIGNED         = 127.0f;
+        constexpr float QVALUE_MAX_UNSIGNED       = 255.0f;
+        constexpr float RECPI_QVALUE_MAX_SIGNED   = 1 / QVALUE_MAX_SIGNED;
+        constexpr float RECPI_QVALUE_MAX_UNSIGNED = 1 / QVALUE_MAX_UNSIGNED;
+
+        constexpr float QVALUE_MAX       = use_unsigned ? QVALUE_MAX_UNSIGNED : QVALUE_MAX_SIGNED;
+        constexpr float RECPI_QVALUE_MAX = use_unsigned ? RECPI_QVALUE_MAX_UNSIGNED : RECPI_QVALUE_MAX_SIGNED;
+
+        // 0 for row 0-7; 1 for row 8-15
+        half2_t input[2][INSN_K / INSN_N * 2];
+
+#pragma unroll
+        for (int i = 0; i < INSN_K / INSN_N; i++) {
+            input[0][i * 2 + 0] = fpsum[i].data[0];
+            input[0][i * 2 + 1] = fpsum[i].data[2];
+            input[1][i * 2 + 0] = fpsum[i].data[1];
+            input[1][i * 2 + 1] = fpsum[i].data[3];
+        }
+
+        half_t maxvalue[2];
+        maxvalue[0] = 0;
+        maxvalue[1] = 0;
+#pragma unroll
+        for (int i = 0; i < INSN_K / INSN_M * 2; i++) {
+            half2_t abs0 = __habs2(input[0][i]);
+            half2_t abs1 = __habs2(input[1][i]);
+            maxvalue[0]  = __hmax(maxvalue[0], __hmax(abs0.x, abs0.y));
+            maxvalue[1]  = __hmax(maxvalue[1], __hmax(abs1.x, abs1.y));
+        }
+#pragma unroll
+        for (int mask = 2; mask > 0; mask /= 2) {
+            maxvalue[0] = __hmax(maxvalue[0], __shfl_xor_sync(~0, maxvalue[0], mask));
+            maxvalue[1] = __hmax(maxvalue[1], __shfl_xor_sync(~0, maxvalue[1], mask));
+        }
+        maxvalue[0] = __shfl_sync(~0, maxvalue[0], laneId / 4 * 4);
+        maxvalue[1] = __shfl_sync(~0, maxvalue[1], laneId / 4 * 4);
+
+        float scale[2];
+        scale[0] = float(maxvalue[0]) * RECPI_QVALUE_MAX;
+        scale[1] = float(maxvalue[1]) * RECPI_QVALUE_MAX;
+        if (laneId % 4 == 0) {
+            output_scale[laneId / 4]     = half_t(scale[0]);
+            output_scale[laneId / 4 + 8] = half_t(scale[1]);
+        }
+
+        float rscale[2];
+        rscale[0] = cuda_frcp(scale[0]);
+        rscale[1] = cuda_frcp(scale[1]);
+
+        uint32_t qpacks[2][INSN_K / INSN_M * 2];
+#pragma unroll
+        for (int i = 0; i < INSN_K / INSN_M * 2; i++) {
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+                float2 fval  = half22float2(input[j][i]) * make_float2(rscale[j], rscale[j]);
+                qpacks[j][i] = quantize_float2<8, use_unsigned>(fval) << (laneId % 4 * 8);
+            }
+        }
+
+#pragma unroll
+        for (int mask = 1; mask <= 2; mask *= 2) {
+#pragma unroll
+            for (int i = 0; i < INSN_K / INSN_M * 2; i++) {
+#pragma unroll
+                for (int j = 0; j < 2; j++) {
+                    qpacks[j][i] |= __shfl_xor_sync(~0, qpacks[j][i], mask);
+                }
+            }
+        }
+
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            if (laneId % 4 == i) {
+                output.x = qpacks[0][0 + i];
+                output.y = qpacks[1][0 + i];
+                output.z = qpacks[0][4 + i];
+                output.w = qpacks[1][4 + i];
+            }
+        }
+    }
+
+    template<bool fuse_glu>
+    struct quantize_w8a8_fuse_lora_kernel {
+        using oscales_t = packed_ascale_t;
+
+        static constexpr int MIN_ARCH = std::is_same_v<half_t, __nv_bfloat16> ? 800 : 750;
+        static constexpr size_t SHMEM_PER_WARP =
+            ceilDiv<size_t>(Base::template load_act_to_fpsum<fuse_glu>::SHMEM_SIZE, 128) * 128;
+        static constexpr size_t SHMEM_SIZE = SHMEM_PER_WARP * NUM_WARPS;
+
+        struct Arguments {
+            const half_t *input;
+            const packed_wscale_t *smooth_factor;
+            packed_act_t *output;
+            oscales_t *oscales;
+            const packed_fpsum_t *lora_wgt_down;
+            float *lora_act;
+
+            int lora_rank;
+
+            // aligned to BLOCK_M and BLOCK_N
+            int M, N;
+            // the actual M and N
+            int actualM, actualN;
+
+            bool alwaysfalse;
+        };
+
+        __device__ __forceinline__ void operator()(Arguments args) {
+            const BlockInfo binfo = {
+                .bm         = (int)blockIdx.x,
+                .bn         = (int)blockIdx.y,
+                .numBlocksM = (int)gridDim.x,
+                .numBlocksN = (int)gridDim.y,
+            };
+
+            const int bm     = binfo.bm;
+            const int bn     = binfo.bn;
+            const int warpId = threadIdx.x / WARP_SIZE;
+
+            const int m_offset = bm * BLOCK_M + warpId * WARP_M;
+            const int n_offset = bn * BLOCK_N * (fuse_glu ? 2 : 1);
+
+            extern __shared__ uint8_t shmem[];
+
+            fpsum_warp fpsum;
+
+            Base::template load_act_to_fpsum<fuse_glu>()(args.input + m_offset * args.actualN + n_offset,
+                                                         args.actualN,
+                                                         args.actualM - m_offset,
+                                                         args.actualN - n_offset,
+                                                         fpsum,
+                                                         shmem + warpId * SHMEM_PER_WARP);
+
+            CHECK_NAN(fpsum, "fpsum");
+
+            using EpilogueLoraDown = typename Lora<GEMMConfig_W8A8>::EpilogueLoraDown;
+
+            EpilogueLoraDown()(binfo,
+                               fpsum,
+                               args.M,
+                               args.N,
+                               0,
+                               typename EpilogueLoraDown::Arguments{
+                                   .lora_wgt_down = args.lora_wgt_down,
+                                   .lora_act      = args.lora_act,
+                                   .rank          = args.lora_rank,
+                                   .alwaysfalse   = args.alwaysfalse,
+                               });
+
+            EpilogueQuantize<false, false>()(
+                binfo,
+                fpsum,
+                args.M,
+                args.N,
+                0,
+                typename EpilogueQuantize<false, false>::Arguments{.qout          = args.output,
+                                                                   .oscales       = args.oscales,
+                                                                   .shift_value   = 0,
+                                                                   .smooth_factor = args.smooth_factor});
         }
     };
 

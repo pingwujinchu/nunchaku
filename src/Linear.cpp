@@ -533,7 +533,37 @@ Tensor GEMM_W8A8::forward_quant(QuantizedActivation qact) {
     auto shape = TensorShape(qact.act.shape.dataExtent);
     shape[-1]  = out_features;
     Tensor out = Tensor::allocate(shape, this->dtype, qact.act.device());
-    kernels::gemm_w8a8(qact.act, this->qweight, out, qact.ascales, this->wscales, this->bias);
+    
+    // Call gemm_w8a8 with new signature (all optional params default to {})
+    kernels::gemm_w8a8(
+        qact.act,           // act
+        this->qweight,      // wgt
+        out,                // out
+        {},                 // qout
+        qact.ascales,       // ascales
+        this->wscales,      // wscales
+        {},                 // oscales
+        {},                 // poolout
+        {},                 // lora_act_in
+        {},                 // lora_up
+        {},                 // lora_down
+        {},                 // lora_act_out
+        {},                 // norm_q
+        {},                 // norm_k
+        {},                 // rotary_emb
+        this->bias,         // bias
+        {},                 // smooth_factor
+        {},                 // out_vk
+        {},                 // out_linearattn
+        {},                 // lora_scales
+        false,              // fuse_silu
+        1.0f,               // alpha
+        {},                 // wcscales
+        {},                 // out_q
+        {},                 // out_k
+        {},                 // out_v
+        0                   // attn_tokens
+    );
 
     debug("gemm.out", out);
     return out;
